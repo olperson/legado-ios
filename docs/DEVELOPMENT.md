@@ -9,6 +9,18 @@
 
 在独立仓库根目录打开 `Legado.xcodeproj`，选择 `Legado` Scheme。真机运行需要自行设置签名团队；请勿将证书或描述文件提交到仓库。
 
+### Windows 本机编译
+
+在已配置本项目专用 WSL 2 发行版 `LegadoIPA` 的电脑上，从主仓库根目录运行：
+
+```powershell
+.\scripts\build-windows-ipa.ps1
+```
+
+未签名的 iPhone / iPad 安装包会写入 `output\main\legado-ios-wsl-unsigned.ipa`。Swift、xtool、Apple SDK 和依赖缓存位于本项目的 `.build\wsl-ipa\runtime`。首次导入 SDK 时可传入 `-XcodeXip 'C:\路径\Xcode_27.1.xip'`。
+
+WSL 会编译应用源码，按工程清单链接离线语音库。图片目录、图标和 Readium ZIP 的隐私资源取自与当前资源匹配的上游 v0.1.18 发行包。脚本会核对发行包摘要、资源目录和依赖版本。
+
 ## 代码结构
 
 | 路径 | 用途 |
