@@ -6,12 +6,13 @@ struct LegadoApp: App {
     @UIApplicationDelegateAdaptor(LegadoAppDelegate.self) private var appDelegate
     @StateObject private var library: ApplicationLibrary
     @ObservedObject private var backups = WebDAVBackupService.shared
+    @State private var incomingBackupURL: URL?
 
     init() {
         AppDiagnostics.shared.start()
         SourceWebViewExecutorRegistry.shared.register(WKSourceWebViewExecutor())
         let demo = ProcessInfo.processInfo.arguments.contains("-uiDemo")
-        let database = demo ? nil : try? LegadoDatabase(url: LegadoDatabase.defaultURL())
+        let database = demo ? nil : try? LegadoDatabase.shared()
         if !demo {
             WebDAVBackupScheduler.shared.configure { destinations, didSave in
                 guard let database else { throw LibraryRestoreError.unavailable }
@@ -36,7 +37,7 @@ struct LegadoApp: App {
         let rssLibrary = models.rssLibrary
         let ruleSubscriptions = models.ruleSubscriptions
         return WindowGroup {
-            RootTabView()
+            RootTabView(incomingBackupURL: $incomingBackupURL)
                 .environmentObject(sourceLibrary)
                 .environmentObject(bookLibrary)
                 .environmentObject(replaceRuleLibrary)
@@ -50,7 +51,11 @@ struct LegadoApp: App {
                     if let database = bookLibrary.syncDatabase {
                         try? await backups.resumeAfterInterruption(database: database)
                     }
-                    await sourceLibrary.load()
+                    // Load books and sources in parallel so the bookshelf renders immediately.
+                    async let initialBooks: Void = bookLibrary.load()
+                    async let initialSources: Void = sourceLibrary.load()
+                    _ = await (initialBooks, initialSources)
+
                     if let index = ProcessInfo.processInfo.arguments.firstIndex(of: "-uiAutomationImportURL"),
                        ProcessInfo.processInfo.arguments.indices.contains(index + 1),
                        let url = URL(string: ProcessInfo.processInfo.arguments[index + 1]) {
@@ -59,19 +64,43 @@ struct LegadoApp: App {
                             sourceLibrary.notice = nil
                         }
                     }
-                    await bookLibrary.load()
-                    await replaceRuleLibrary.load()
-                    await readingActivity.load()
-                    await rssLibrary.load()
-                    await ruleSubscriptions.load()
+                    if !ProcessInfo.processInfo.arguments.contains("-uiDemo") {
+                        do {
+                            let db = try LegadoDatabase.shared()
+                            try await db.applyImportedPreferences()
+                            try await OfflineEditions.shared.activate(sources: sourceLibrary.sources)
+                        } catch {
+                            sourceLibrary.notice = .init(kind: .error, title: "书库恢复失败", detail: error.localizedDescription)
+                        }
+                    }
+                    async let loadRules: Void = replaceRuleLibrary.load()
+                    async let loadActivity: Void = readingActivity.load()
+                    async let loadRSS: Void = rssLibrary.load()
+                    async let loadSubs: Void = ruleSubscriptions.load()
+                    _ = await (loadRules, loadActivity, loadRSS, loadSubs)
                     if UserDefaults.standard.bool(forKey: "auto_refresh") {
                         await bookLibrary.checkForUpdates(sources: sourceLibrary.sources, onlyRead: UserDefaults.standard.bool(forKey: "onlyUpdateRead"))
                     }
                     await ruleSubscriptions.checkAutomaticUpdates(bookSources: sourceLibrary, rssSources: rssLibrary, replaceRules: replaceRuleLibrary)
+                    if !ProcessInfo.processInfo.arguments.contains("-uiDemo"), let database = bookLibrary.syncDatabase,
+                       (try? await database.pendingBackupSession() == nil) == true {
+                        WebDAVBackupCoordinator.shared.runAutomaticBackupIfDue {
+                            await bookLibrary.waitForLibraryWrites()
+                            await sourceLibrary.waitForLibraryWrites()
+                            await replaceRuleLibrary.waitForLibraryWrites()
+                            await readingActivity.waitForLibraryWrites()
+                            await rssLibrary.waitForLibraryWrites()
+                            await ruleSubscriptions.waitForLibraryWrites()
+                        }
+                    }
                 }
                 .onOpenURL { url in
                     guard !backups.isRestoring else { return }
                     Task {
+                        if url.isFileURL && url.pathExtension.lowercased() == "legadobackup" {
+                            incomingBackupURL = url
+                            return
+                        }
                         if url.isFileURL && url.pathExtension.lowercased() == "epub" {
                             let file = LocalBookImportFile(url: url)
                             await bookLibrary.load()
@@ -126,7 +155,13 @@ private final class ApplicationLibrary: ObservableObject {
         await restored.ruleSubscriptions.load()
         restored.loadedAfterRestore = true
         models = restored
-        restored.sourceLibrary.notice = .init(kind: .success, title: "备份已恢复", detail: "书架和设置已重新载入。")
+        do {
+            try await database?.applyImportedPreferences()
+            try await OfflineEditions.shared.activate(sources: restored.sourceLibrary.sources)
+            restored.sourceLibrary.notice = .init(kind: .success, title: "备份已恢复", detail: "书架和设置已重新载入。")
+        } catch {
+            restored.sourceLibrary.notice = .init(kind: .error, title: "备份已恢复，重新载入失败", detail: error.localizedDescription)
+        }
     }
 }
 
@@ -143,7 +178,8 @@ private final class ApplicationModels {
 
     var canRestore: Bool {
         sourceLibrary.canRestoreSnapshot && bookLibrary.canRestoreSnapshot && readingActivity.canRestoreSnapshot &&
-            replaceRuleLibrary.canRestoreSnapshot && ruleSubscriptions.canRestoreSnapshot && !rssLibrary.isWorking
+            replaceRuleLibrary.canRestoreSnapshot && ruleSubscriptions.canRestoreSnapshot && !rssLibrary.isWorking &&
+            !WebDAVBackupCoordinator.shared.isWorking
     }
 
     init(demo: Bool, database: LegadoDatabase?) {

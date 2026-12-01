@@ -65,6 +65,7 @@ final class WebDAVBackupService: ObservableObject {
         guard let saved = try await database.pendingBackupSession() else { return }
         let session = try BackupSessionState.decode(saved)
         try session.applyAccount()
+        WebDAVBackupCoordinator.shared.reloadAfterFullRestore()
         await session.applyCookies()
         try await database.acknowledgeBackupSession(saved)
     }
@@ -80,7 +81,9 @@ final class WebDAVBackupService: ObservableObject {
         do {
             try await ChapterContentCache.live().prepareForBackup()
             let sessions = try await BackupSessionState.capture()
-            let fingerprint = try await database.createFullBackup(at: file, connection: sessions)
+            let fingerprint = try await OfflineEditions.shared.withStableFiles(restoring: false) {
+                try await database.createFullBackup(at: file, connection: sessions)
+            }
             // A file rename/removal and its shelf update span two stores. An automatic
             // backup racing that operation must retry with the matching book identifiers.
             guard stableFileRevision() == revision else { throw LibraryRestoreError.busy }
@@ -101,7 +104,9 @@ final class WebDAVBackupService: ObservableObject {
         defer { isRestoring = false }
         let data = try await Task.detached { try LegadoDatabase.fullBackupConnection(at: archive) }.value
         _ = try BackupSessionState.decode(data)
-        try await database.restoreFullBackup(from: archive)
+        _ = try await OfflineEditions.shared.withStableFiles(restoring: true) {
+            try await database.restoreFullBackup(from: archive)
+        }
         // The database transaction also records the sessions to install. A process
         // termination or locked Keychain can resume this step without reimporting.
         var sessionPending = false

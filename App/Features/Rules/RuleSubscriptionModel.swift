@@ -16,10 +16,14 @@ final class RuleSubscriptionModel: ObservableObject {
     private var persistedValues: [RuleSub] = []
 
     init(repository: SQLiteConfigurationRepository? = nil, transport: any HTTPTransport = URLSessionHTTPTransport.shared) {
-        self.repository = repository ?? (try? LegadoDatabase(url: LegadoDatabase.defaultURL())).map { SQLiteConfigurationRepository(database: $0) }
+        self.repository = repository ?? (try? LegadoDatabase.shared()).map { SQLiteConfigurationRepository(database: $0) }
         self.transport = transport
     }
     var canRestoreSnapshot: Bool { !isCheckingUpdates && saveTask == nil }
+
+    func waitForLibraryWrites() async {
+        _ = await saveTask?.value
+    }
 
     func load() async {
         guard let repository else { errorMessage = "无法打开规则订阅数据库"; return }

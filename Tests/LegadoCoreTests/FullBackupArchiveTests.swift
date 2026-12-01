@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 import ZIPFoundation
 @testable import LegadoCore
@@ -76,6 +77,32 @@ struct FullBackupArchiveTests {
         #expect(new.preferences()["webdav.schedule.settings"] as? Data == Data([1]))
         #expect(new.preferences()["webdav.schedule.runtime"] as? Int == 7)
         #expect(new.preferences()["webdav.base.test"] == nil)
+    }
+
+    @Test func restoresVersionSevenBackupIntoVersionEightLibrary() async throws {
+        let temp = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let old = storage(in: temp, name: "old")
+        let new = storage(in: temp, name: "new")
+        defer {
+            try? fm.removeItem(at: temp)
+            for store in [old, new] { store.defaults.removePersistentDomain(forName: store.domain) }
+        }
+        let oldURL = old.support.appendingPathComponent("legado.sqlite3")
+        let oldDB = try LegadoDatabase(url: oldURL)
+        _ = try await oldDB.recordSearchKeyword("历史记录", at: 10)
+        var connection: OpaquePointer?
+        try #require(sqlite3_open(oldURL.path, &connection) == SQLITE_OK)
+        defer { sqlite3_close(connection) }
+        try #require(sqlite3_exec(connection, "DROP TABLE library_documents; PRAGMA user_version = 7", nil, nil, nil) == SQLITE_OK)
+        let archive = temp.appendingPathComponent("version-seven.zip")
+        _ = try await oldDB.createFullBackup(at: archive, connection: nil, storage: old)
+
+        let current = try LegadoDatabase(url: new.support.appendingPathComponent("legado.sqlite3"))
+        _ = try await current.recordSearchKeyword("本机记录", at: 20)
+        _ = try await current.restoreFullBackup(from: archive, storage: new)
+        #expect(try await current.loadSearchKeywords(order: .usage).map(\.word) == ["历史记录"])
+        try await current.storeRules([])
+        #expect(try await current.storedRules(legacyURL: new.support.appendingPathComponent("replace-rules.json")).isEmpty)
     }
 
     @Test func rollsBackChangedFilesAndDatabaseOnInstallationFailure() async throws {

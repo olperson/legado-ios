@@ -28,7 +28,7 @@ final class ReadingActivityModel: ObservableObject {
         self.deviceID = deviceID
     }
 
-    static func live(database: LegadoDatabase? = try? LegadoDatabase(url: LegadoDatabase.defaultURL())) -> ReadingActivityModel {
+    static func live(database: LegadoDatabase? = try? LegadoDatabase.shared()) -> ReadingActivityModel {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Legado", isDirectory: true)
         let key = "legado.reading.device-id"
@@ -62,6 +62,11 @@ final class ReadingActivityModel: ObservableObject {
 
     func summaries(searchKey: String, sortMode: Int) -> [ReadRecordSummary] {
         service.displayedSummaries(readRecords, searchKey: searchKey, sortMode: sortMode)
+    }
+
+    func waitForLibraryWrites() async {
+        await bookmarkSaveTask?.value
+        await recordSaveTask?.value
     }
 
     func load() async {
@@ -114,8 +119,12 @@ final class ReadingActivityModel: ObservableObject {
     }
 
     func removeBookmark(_ bookmark: Bookmark) async {
-        let updated = bookmarks.filter { $0.id != bookmark.id }
-        await persistBookmarks(updated)
+        await removeBookmarks([bookmark])
+    }
+
+    func removeBookmarks(_ removed: [Bookmark]) async {
+        let ids = Set(removed.map(\.id))
+        await persistBookmarks(bookmarks.filter { !ids.contains($0.id) })
     }
 
     func updateBookmark(_ bookmark: Bookmark) async {

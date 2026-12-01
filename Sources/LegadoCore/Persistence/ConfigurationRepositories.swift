@@ -88,6 +88,15 @@ public struct HttpTTS: Codable, Hashable, Identifiable, Sendable {
     public var enabledCookieJar: Bool?
     public var loginCheckJs: String?
     public var lastUpdateTime: Int64
+
+    public var isRetiredNextEngine: Bool {
+        if id == 1_768_175_007_437 { return true }
+        let normalizedName = name.folding(options: [.caseInsensitive, .widthInsensitive], locale: nil)
+        let significantScalars = normalizedName.unicodeScalars.filter { CharacterSet.alphanumerics.contains($0) }
+        let identifier = String(significantScalars)
+        return identifier == "next引擎" || identifier == "next引擎长按切换音色"
+    }
+
     public init(id: Int64 = Int64(Date().timeIntervalSince1970 * 1_000), name: String = "", url: String = "") {
         self.id = id; self.name = name; self.url = url; contentType = nil; concurrentRate = "0"
         loginUrl = nil; loginUi = nil; header = nil; jsLib = nil; enabledCookieJar = false
@@ -402,7 +411,7 @@ public actor SQLiteLegadoCookieRepository: LegadoCookieRepository {
 
 public enum SearchKeywordRepositoryFactory {
     public static func live(defaults: UserDefaults = .standard) -> any SearchKeywordRepository {
-        guard let database = try? LegadoDatabase(url: LegadoDatabase.defaultURL()) else {
+        guard let database = try? LegadoDatabase.shared() else {
             return InMemorySearchKeywordRepository()
         }
         return SQLiteSearchKeywordRepository(
@@ -414,7 +423,7 @@ public enum SearchKeywordRepositoryFactory {
 
 public enum SearchBookRepositoryFactory {
     public static func live() -> any SearchBookRepository {
-        guard let database = try? LegadoDatabase(url: LegadoDatabase.defaultURL()) else {
+        guard let database = try? LegadoDatabase.shared() else {
             return InMemorySearchBookRepository()
         }
         return SQLiteSearchBookRepository(database: database)
@@ -479,6 +488,18 @@ public final class PersistentRuntimeCache: @unchecked Sendable {
         sqlite3_bind_text(statement, 1, key, -1, Self.transient)
         sqlite3_bind_text(statement, 2, value, -1, Self.transient)
         sqlite3_bind_int64(statement, 3, deadline)
+        sqlite3_step(statement)
+    }
+
+    func remove(_ key: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let handle else { return }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, "DELETE FROM caches WHERE `key` = ?", -1, &statement, nil) == SQLITE_OK,
+              let statement else { return }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, key, -1, Self.transient)
         sqlite3_step(statement)
     }
 

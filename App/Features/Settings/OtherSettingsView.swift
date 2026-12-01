@@ -32,6 +32,12 @@ struct OtherSettingsView: View {
                     ForEach(BookshelfSort.allCases) { sort in Text(sort.title).tag(sort.rawValue) }
                 }
             }
+            Section("书库") {
+                NavigationLink("本机书库备份") { LocalBackupView() }
+                NavigationLink("WebDAV 云备份") { WebDAVBackupView() }
+                NavigationLink("导入阅读备份") { AndroidLibraryImportView() }
+                NavigationLink("整书离线") { OfflineBooksView() }
+            }
             Section("网络与存储") {
                 NavigationLink {
                     NetworkSettingsView()
@@ -86,7 +92,7 @@ struct OtherSettingsView: View {
                 await WKWebsiteDataStore.default().removeData(ofTypes: [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache, WKWebsiteDataTypeOfflineWebApplicationCache], modifiedSince: .distantPast)
                 URLCache.shared.removeAllCachedResponses()
             case .database:
-                let database = try LegadoDatabase(url: LegadoDatabase.defaultURL())
+                let database = try LegadoDatabase.shared()
                 try await database.compact()
             }
             DiagnosticLog.shared.record(category: "存储", message: "\(operation.rawValue)完成")

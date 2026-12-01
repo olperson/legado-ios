@@ -36,20 +36,20 @@
       ],
       "versions": [
         {
-          "version": "0.1.16",
-          "buildVersion": "30",
-          "date": "2026-11-23T14:47:50Z",
-          "localizedDescription": "小浣熊阅读 0.1.16 正式版（构建 30），支持 iOS / iPadOS 15.0 及以上。\n\n- **在线小说续读和切章**　书架和书籍详情页会提前准备上次读到的正文。已缓存的章节可以离线打开，来回切换时会复用相邻章节的正文和排版。\n- **后台缓存**　阅读时默认静默缓存后面 5 章，往后读会继续补齐。接近目录末尾时，会为允许更新的书籍检查新章节。\n- **目录和排版**　目录改为全屏，未下载的章节右侧有云图标。章节标题与正文的间距更宽，阅读设置中的文字统一左对齐。支持的书源可查看本章评论。\n- **EPUB 与字体**　可以选择默认使用原书排版或文字阅读模式。原书目录支持折叠，改善章节跳转、阅读位置恢复和自定义字体导入。\n\n下载附件中的 IPA，使用自己的签名工具安装。可用同页的 SHA256SUMS 校验下载文件。此版本已在模拟器验证缓存续读与前后切章，尚未进行真机安装验证。应用不附带书源或在线书库，在线阅读需自行导入书源。\n",
-          "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.16/legado-ios-v0.1.16-build30-unsigned.ipa",
-          "size": 16507334,
+          "version": "0.1.18",
+          "buildVersion": "33",
+          "date": "2026-11-27T18:12:09Z",
+          "localizedDescription": "小浣熊阅读 0.1.18（构建 33），支持 iOS / iPadOS 15.0 及以上。\n\n- 新增 WebDAV 云备份，支持自动备份、查看历史版本和预览后合并恢复。\n- 新增微软 Edge 在线朗读和可下载的 MeloTTS 离线中文语音，保留系统朗读和自定义 HTTP TTS。\n- 更新文字和 EPUB 阅读界面，新增自动阅读调速，改善翻页、深色模式和 EPUB 排版设置。\n- 改进书源管理、网页登录和规则解析兼容性，优化书源列表与阅读统计。\n\n下载附件中的未签名 IPA，使用自己的签名工具安装。可用同页的 SHA256SUMS 校验文件。真机安装尚未验证。在线阅读需自行导入书源，应用不附带书源或在线书库。\n",
+          "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.18/legado-ios-v0.1.18-build33-unsigned.ipa",
+          "size": 29874799,
           "minOSVersion": "15.0"
         }
       ],
-      "version": "0.1.16",
-      "versionDate": "2026-11-23T14:47:50Z",
-      "versionDescription": "小浣熊阅读 0.1.16 正式版（构建 30），支持 iOS / iPadOS 15.0 及以上。\n\n- **在线小说续读和切章**　书架和书籍详情页会提前准备上次读到的正文。已缓存的章节可以离线打开，来回切换时会复用相邻章节的正文和排版。\n- **后台缓存**　阅读时默认静默缓存后面 5 章，往后读会继续补齐。接近目录末尾时，会为允许更新的书籍检查新章节。\n- **目录和排版**　目录改为全屏，未下载的章节右侧有云图标。章节标题与正文的间距更宽，阅读设置中的文字统一左对齐。支持的书源可查看本章评论。\n- **EPUB 与字体**　可以选择默认使用原书排版或文字阅读模式。原书目录支持折叠，改善章节跳转、阅读位置恢复和自定义字体导入。\n\n下载附件中的 IPA，使用自己的签名工具安装。可用同页的 SHA256SUMS 校验下载文件。此版本已在模拟器验证缓存续读与前后切章，尚未进行真机安装验证。应用不附带书源或在线书库，在线阅读需自行导入书源。\n",
-      "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.16/legado-ios-v0.1.16-build30-unsigned.ipa",
-      "size": 16507334,
+      "version": "0.1.18",
+      "versionDate": "2026-11-27T18:12:09Z",
+      "versionDescription": "小浣熊阅读 0.1.18（构建 33），支持 iOS / iPadOS 15.0 及以上。\n\n- 新增 WebDAV 云备份，支持自动备份、查看历史版本和预览后合并恢复。\n- 新增微软 Edge 在线朗读和可下载的 MeloTTS 离线中文语音，保留系统朗读和自定义 HTTP TTS。\n- 更新文字和 EPUB 阅读界面，新增自动阅读调速，改善翻页、深色模式和 EPUB 排版设置。\n- 改进书源管理、网页登录和规则解析兼容性，优化书源列表与阅读统计。\n\n下载附件中的未签名 IPA，使用自己的签名工具安装。可用同页的 SHA256SUMS 校验文件。真机安装尚未验证。在线阅读需自行导入书源，应用不附带书源或在线书库。\n",
+      "downloadURL": "https://github.com/Aminark/legado-ios/releases/download/v0.1.18/legado-ios-v0.1.18-build33-unsigned.ipa",
+      "size": 29874799,
       "appPermissions": {
         "entitlements": [],
         "privacy": {

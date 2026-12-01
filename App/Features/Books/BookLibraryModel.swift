@@ -42,7 +42,7 @@ enum AppBookChapterRepository {
     static func live() -> any BookChapterRepository {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Legado", isDirectory: true)
-        guard let database = try? LegadoDatabase(url: base.appendingPathComponent("legado.sqlite3")) else {
+        guard let database = try? LegadoDatabase.shared(url: base.appendingPathComponent("legado.sqlite3")) else {
             return FileBookChapterRepository.live()
         }
         return SQLiteBookChapterRepository(
@@ -138,7 +138,7 @@ final class BookLibraryModel: ObservableObject {
             .flatMap { try? JSONDecoder().decode([String: BookProgress].self, from: $0) }) ?? [:]
     }
 
-    static func live(database: LegadoDatabase? = try? LegadoDatabase(url: LegadoDatabase.defaultURL())) -> BookLibraryModel {
+    static func live(database: LegadoDatabase? = try? LegadoDatabase.shared()) -> BookLibraryModel {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Legado", isDirectory: true)
         let legacyBooks = base.appendingPathComponent("books.json")
@@ -199,6 +199,12 @@ final class BookLibraryModel: ObservableObject {
         try await restore.value
     }
 
+    func waitForLibraryWrites() async {
+        await waitForSourceSwitch()
+        _ = await bookSaveTask?.value
+        _ = await groupSaveTask?.value
+    }
+
     func load() async {
         loadGeneration &+= 1
         let generation = loadGeneration
@@ -255,7 +261,7 @@ final class BookLibraryModel: ObservableObject {
         var config = updated[index].readConfig ?? BookReadConfig()
         change(&config)
         updated[index].readConfig = config
-        return await persist(updated)
+        return await persist(updated, progressBook: updated[index])
     }
 
     @discardableResult
@@ -420,7 +426,7 @@ final class BookLibraryModel: ObservableObject {
               books[index].origin == "local", books[index].coverUrl?.isEmpty != false else { return }
         var updated = books
         updated[index].coverUrl = dataURL
-        await persist(updated)
+        await persist(updated, progressBook: updated[index])
     }
 
     private func persistPendingProgress() {
@@ -662,7 +668,7 @@ final class BookLibraryModel: ObservableObject {
         var updated = books
         if included { updated[index].group |= group.groupId }
         else { updated[index].group &= ~group.groupId }
-        await persist(updated)
+        await persist(updated, progressBook: updated[index])
     }
 
     func setBook(_ book: Book, groupIDs: Set<Int64>) async {
@@ -674,7 +680,7 @@ final class BookLibraryModel: ObservableObject {
         let selectedMask = groupIDs.reduce(Int64(0), |)
         var updated = books
         updated[index].group = (updated[index].group & ~customMask) | selectedMask
-        await persist(updated)
+        await persist(updated, progressBook: updated[index])
     }
 
     func remove(bookURL: String) async {

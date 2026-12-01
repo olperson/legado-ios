@@ -73,4 +73,9 @@ final class BackupSessionStateTests: XCTestCase {
         let invalidCookie = Data(#"{"version":1,"http":[],"web":[],"sources":{"one":[{"name":"session","value":"one","domain":"","path":"/","secure":true}]}}"#.utf8)
         XCTAssertThrowsError(try BackupSessionState.decode(invalidCookie))
     }
+
+    func testAcceptsSessionsFromBeforeLibraryCloudBackupWasAdded() throws {
+        let legacy = Data(#"{"version":1,"http":[],"web":[],"sources":{}}"#.utf8)
+        _ = try BackupSessionState.decode(legacy)
+    }
 }

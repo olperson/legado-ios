@@ -94,6 +94,25 @@ private final class JavaScriptDirectRequestMock: JavaScriptRedirectNetworkLoadin
 }
 
 struct JavaScriptRuleEvaluatorTests {
+    @Test func sourceCachePersistsAcrossEvaluationsAndHonorsExpiryAndDeletion() throws {
+        let evaluator = JavaScriptRuleEvaluator()
+        let id = UUID().uuidString
+        func evaluate(_ script: String, sourceName: String = "first") throws -> JSONValue {
+            let source = BookSource(bookSourceUrl: "https://\(id).test/\(sourceName)", bookSourceName: sourceName)
+            return try evaluator.evaluate(script: script, result: .null, executionContext: .init(source: source)).value
+        }
+        defer { _ = try? evaluate("cache.delete('value')") }
+        _ = try evaluate("cache.put('value', 'saved')")
+        #expect(try evaluate("cache.get('value')") == .string("saved"))
+        #expect(try evaluate("cache.get('value')", sourceName: "second") == .null)
+        _ = try evaluate("cache.put('value', 'expired', -1)")
+        #expect(try evaluate("cache.get('value')") == .null)
+        _ = try evaluate("cache.put('value', '', 60)")
+        #expect(try evaluate("cache.get('value')") == .string(""))
+        _ = try evaluate("cache.delete('value')")
+        #expect(try evaluate("cache.get('value') === null") == .bool(true))
+    }
+
     @Test func nestedAJAXIgnoresWebScriptUntilWebViewIsEnabled() throws {
         let evaluator = JavaScriptRuleEvaluator(networkLoader: InactiveWebScriptNetworkMock())
         let result = try evaluator.evaluate(script: "java.ajax(result)", result: .string(
@@ -273,6 +292,23 @@ struct JavaScriptRuleEvaluatorTests {
 
         #expect(value.value.stringValue == "lib:ok")
     }
+    @Test func sharedLibraryHasAnIndependentByteLimit() throws {
+        var source = BookSource(bookSourceUrl: "https://library.example.test", bookSourceName: "Large shared library")
+        source.jsLib = "/*" + String(repeating: "测", count: 25_000) + "*/ function value() { return 'ok'; }"
+        let context = RuleExecutionContext(source: source)
+        let evaluator = JavaScriptRuleEvaluator()
+        let output = try evaluator.evaluate(script: "value()", result: .null, executionContext: context)
+        #expect(output.value.stringValue == "ok")
+
+        #expect(throws: RuleEngineError.self) {
+            try JavaScriptRuleEvaluator(maximumLibraryLength: 64 * 1_024)
+                .evaluate(script: "value()", result: .null, executionContext: context)
+        }
+        #expect(throws: RuleEngineError.self) {
+            try evaluator.evaluate(script: source.jsLib ?? "", result: .null, executionContext: .init())
+        }
+    }
+
     @Test func providesAjaxAndConnectWithLegadoURLOptions() throws {
         var source = BookSource(bookSourceUrl: "https://js-network.example.test", bookSourceName: "JS 网络源")
         source.header = #"{"X-Source":"source"}"#
@@ -503,6 +539,41 @@ struct JavaScriptRuleEvaluatorTests {
 
         #expect(result.values.isEmpty)
         #expect(result.diagnostics.contains { $0.code == "rule.resource_limit" })
+    }
+
+    @Test func handlesCyclicJavaScriptObjectsWithoutStackOverflow() throws {
+        let evaluator = JavaScriptRuleEvaluator()
+        let result = try evaluator.evaluate(
+            script: "var a = { name: 'ok' }; a.self = a; java.put('cyclic', a); a",
+            result: .null,
+            executionContext: .init()
+        )
+        #expect(result.value["name"] == .string("ok"))
+        #expect(result.value["self"] == .null)
+        #expect(result.variables["cyclic"]?.contains("ok") == true)
+    }
+
+    @Test func runsScriptWorkerOnDedicatedLargeStackAndIsolatesReusedVMGlobals() async throws {
+        let onWorker = try await RuleExecutionWorker.run {
+            RuleExecutionWorker.isCurrentWorker
+        }
+        #expect(onWorker)
+
+        let evaluator = JavaScriptRuleEvaluator()
+        let leaked = try await RuleExecutionWorker.runRule {
+            var sawLeak = false
+            for index in 0..<80 {
+                let outcome = try evaluator.evaluate(
+                    script: "var prior = (typeof leakedGlobal !== 'undefined'); leakedGlobal = \(index); prior ? 'LEAKED' : 'CLEAN'",
+                    result: .null,
+                    executionContext: .init()
+                )
+                if outcome.value.stringValue != "CLEAN" { sawLeak = true }
+                RuleExecutionWorker.recycleVirtualMachineIfNeeded()
+            }
+            return sawLeak
+        }
+        #expect(!leaked)
     }
 }
 

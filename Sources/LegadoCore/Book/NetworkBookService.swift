@@ -169,7 +169,7 @@ public struct NetworkBookService: Sendable {
     private let snapshotRecorder: (any DifferentialSnapshotRecording)?
 
     public init(
-        transport: any HTTPTransport = URLSessionHTTPTransport(),
+        transport: any HTTPTransport = URLSessionHTTPTransport.shared,
         urlBuilder: LegadoURLBuilder = .init(),
         engine: RuleEngine = .init(),
         networkPolicy: SourceNetworkPolicy = .shared,
@@ -224,7 +224,8 @@ public struct NetworkBookService: Sendable {
         response: HTTPResponse,
         book initialBook: Book,
         source: BookSource,
-        context: RuleExecutionContext = .init()
+        context: RuleExecutionContext = .init(),
+        predecoded: (text: String, json: JSONValue?)? = nil
     ) async -> BookDetailReport {
         var book = initialBook
         guard let rules = source.ruleBookInfo else {
@@ -232,7 +233,11 @@ public struct NetworkBookService: Sendable {
                 code: "detail.configuration", message: "书源缺少详情规则", rule: book.bookUrl
             )])
         }
-        var document = PageDocument(response: response)
+        var document = if let predecoded {
+            PageDocument(text: predecoded.text, json: predecoded.json, baseURL: response.finalURL.absoluteString)
+        } else {
+            PageDocument(response: response)
+        }
         var diagnostics: [RuleDiagnostic] = []
         var execution = context
         execution.variables = decodeVariables(book.variable).merging(response.requestVariables) { _, value in value }
@@ -300,7 +305,8 @@ public struct NetworkBookService: Sendable {
         response: HTTPResponse,
         bookURL: String,
         source: BookSource,
-        context: RuleExecutionContext
+        context: RuleExecutionContext,
+        predecoded: (text: String, json: JSONValue?)? = nil
     ) async -> SourceSearchOutcome {
         // An empty list with no detail rules is a legitimate no-result page.
         guard source.ruleBookInfo != nil else { return .init(sourceID: source.id, books: [], diagnostics: []) }
@@ -308,7 +314,7 @@ public struct NetworkBookService: Sendable {
         seed.originName = source.bookSourceName
         seed.type = source.bookSourceType
         seed.originOrder = source.customOrder
-        let detail = await analyzeDetail(response: response, book: seed, source: source, context: context)
+        let detail = await analyzeDetail(response: response, book: seed, source: source, context: context, predecoded: predecoded)
         let book = detail.book
         guard !book.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return .init(sourceID: source.id, books: [], diagnostics: detail.diagnostics)
@@ -453,43 +459,65 @@ public struct NetworkBookService: Sendable {
                 let list = await evaluate(listRule, in: document, listMode: true, context: pageContext)
                 diagnostics += list.diagnostics
                 pageContext.variables = list.variables
-                for item in list.listItems(rule: listRule) {
-                    try Task.checkCancellation()
-                    let fragment = PageDocument(value: item, baseURL: document.baseURL, isFragment: true)
-                    var itemContext = pageContext
-                    var chapter = BookChapter(url: "", title: "", bookUrl: book.bookUrl, index: 0)
-                    chapter.baseUrl = canonicalURL
-                    itemContext.chapter = chapter
-                    let name = await evaluate(rules.chapterName, in: fragment, context: itemContext)
-                    itemContext.variables = name.variables
-                    chapter.title = name.joinedString ?? ""
-                    itemContext.chapter = chapter
-                    let url = await evaluate(rules.chapterUrl, in: fragment, context: itemContext)
-                    itemContext.variables = url.variables
-                    chapter.url = (fragment.isHTML ? url.leadingString : url.joinedString) ?? ""
-                    itemContext.chapter = chapter
-                    let info = await evaluate(rules.updateTime, in: fragment, context: itemContext)
-                    itemContext.variables = info.variables
-                    let volume = await evaluate(rules.isVolume, in: fragment, context: itemContext)
-                    itemContext.variables = volume.variables
-                    chapter.isVolume = truthy(volume.joinedString)
-                    chapter.tag = nonempty(info.joinedString)
-                    if nonempty(chapter.url) == nil {
-                        chapter.url = chapter.isVolume ? "#volume-\(chapters.count)" : canonicalURL
+                let items = list.listItems(rule: listRule)
+                if !items.isEmpty {
+                    let cancellation = RuleExecutionCancellation()
+                    let baseURL = document.baseURL
+                    let finalURL = response.finalURL
+                    let bookURL = book.bookUrl
+                    let pageContextSnapshot = pageContext
+                    let initialCount = chapters.count
+                    let parsed = try await withTaskCancellationHandler {
+                        try await RuleExecutionWorker.runRule {
+                            var pageChapters: [BookChapter] = []
+                            var pageDiagnostics: [RuleDiagnostic] = []
+                            pageChapters.reserveCapacity(items.count)
+                            for item in items {
+                                try cancellation.check()
+                                let fragment = PageDocument(value: item, baseURL: baseURL, isFragment: true)
+                                var itemContext = pageContextSnapshot
+                                itemContext.cancellation = cancellation
+                                var chapter = BookChapter(url: "", title: "", bookUrl: bookURL, index: 0)
+                                chapter.baseUrl = canonicalURL
+                                itemContext.chapter = chapter
+                                let name = evaluateSynchronously(rules.chapterName, in: fragment, context: itemContext)
+                                itemContext.variables = name.variables
+                                chapter.title = name.joinedString ?? ""
+                                itemContext.chapter = chapter
+                                let url = evaluateSynchronously(rules.chapterUrl, in: fragment, context: itemContext)
+                                itemContext.variables = url.variables
+                                chapter.url = (fragment.isHTML ? url.leadingString : url.joinedString) ?? ""
+                                itemContext.chapter = chapter
+                                let info = evaluateSynchronously(rules.updateTime, in: fragment, context: itemContext)
+                                itemContext.variables = info.variables
+                                let volume = evaluateSynchronously(rules.isVolume, in: fragment, context: itemContext)
+                                itemContext.variables = volume.variables
+                                chapter.isVolume = truthy(volume.joinedString)
+                                chapter.tag = nonempty(info.joinedString)
+                                if nonempty(chapter.url) == nil {
+                                    chapter.url = chapter.isVolume ? "#volume-\(initialCount + pageChapters.count)" : canonicalURL
+                                }
+                                itemContext.chapter = chapter
+                                let vip = evaluateSynchronously(rules.isVip, in: fragment, context: itemContext)
+                                itemContext.variables = vip.variables
+                                chapter.isVip = truthy(vip.joinedString)
+                                itemContext.chapter = chapter
+                                let pay = evaluateSynchronously(rules.isPay, in: fragment, context: itemContext)
+                                itemContext.variables = pay.variables
+                                pageDiagnostics += [name, url, volume, vip, pay, info].flatMap(\.diagnostics)
+                                guard nonempty(chapter.title) != nil else { continue }
+                                chapter.url = resolve(chapter.url, against: finalURL)
+                                chapter.isPay = truthy(pay.joinedString)
+                                chapter.variable = encodeVariables(itemContext.variables)
+                                pageChapters.append(chapter)
+                            }
+                            return (pageChapters, pageDiagnostics)
+                        }
+                    } onCancel: {
+                        cancellation.cancel()
                     }
-                    itemContext.chapter = chapter
-                    let vip = await evaluate(rules.isVip, in: fragment, context: itemContext)
-                    itemContext.variables = vip.variables
-                    chapter.isVip = truthy(vip.joinedString)
-                    itemContext.chapter = chapter
-                    let pay = await evaluate(rules.isPay, in: fragment, context: itemContext)
-                    itemContext.variables = pay.variables
-                    diagnostics += [name, url, volume, vip, pay, info].flatMap(\.diagnostics)
-                    guard nonempty(chapter.title) != nil else { continue }
-                    chapter.url = resolve(chapter.url, against: response.finalURL)
-                    chapter.isPay = truthy(pay.joinedString)
-                    chapter.variable = encodeVariables(itemContext.variables)
-                    chapters.append(chapter)
+                    chapters += parsed.0
+                    diagnostics += parsed.1
                 }
                 let next = await evaluate(rules.nextTocUrl, in: document, context: pageContext)
                 diagnostics += next.diagnostics
@@ -898,6 +926,27 @@ public struct NetworkBookService: Sendable {
         return await engine.evaluate(rule, in: document.value, listMode: listMode, context: context)
     }
 
+    private func evaluateSynchronously(
+        _ rule: String?,
+        in document: PageDocument,
+        listMode: Bool = false,
+        context: RuleExecutionContext = .init()
+    ) -> RuleEvaluation {
+        guard let rule = nonempty(rule) else { return .init(variables: context.variables) }
+        var context = context
+        context.isHTMLFragment = document.isFragment
+        if document.isHTML {
+            return engine.evaluateSynchronously(
+                rule,
+                inText: document.value.stringValue,
+                baseURL: document.baseURL,
+                listMode: listMode,
+                context: context
+            )
+        }
+        return engine.evaluateSynchronously(rule, in: document.value, listMode: listMode, context: context)
+    }
+
     private func resolve(_ value: String, against baseURL: URL) -> String {
         LegadoURLBuilder.resolve(value, against: baseURL)
     }
@@ -948,14 +997,19 @@ public struct NetworkBookService: Sendable {
         var isFragment = false
 
         init(response: HTTPResponse) {
-            if let json = response.decodedJSON {
+            let (text, json) = response.decodeTextAndJSON()
+            self.init(text: text, json: json, baseURL: response.finalURL.absoluteString)
+        }
+
+        init(text: String, json: JSONValue?, baseURL: String) {
+            if let json {
                 value = json
                 isHTML = false
             } else {
-                value = .string(response.decodedText)
+                value = .string(text)
                 isHTML = true
             }
-            baseURL = response.finalURL.absoluteString
+            self.baseURL = baseURL
         }
 
         init(value: JSONValue, baseURL: String, isFragment: Bool = false) {

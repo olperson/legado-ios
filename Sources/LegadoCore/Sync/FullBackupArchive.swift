@@ -110,7 +110,7 @@ enum FullBackupArchive {
         let name = name.precomposedStringWithCanonicalMapping.lowercased()
         if root == "Support" {
             let sql = databaseName.lowercased()
-            return ![sql, sql + "-wal", sql + "-shm", sql + "-journal", ".legado-restore"].contains(name)
+            return ![sql, sql + "-wal", sql + "-shm", sql + "-journal", ".legado-restore", ".webdav-secret"].contains(name)
         }
         if root == "Documents" { return name != "backups" }
         return root == "SpeechCache"
@@ -313,13 +313,20 @@ enum FullBackupArchive {
         let source = stage.appendingPathComponent(dbFile)
         try withDatabase(at: source, create: false) { staged in
             let sql = "SELECT type,name,tbl_name,coalesce(sql,'') FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type,name"
-            guard try rows(staged, sql) == rows(database, sql),
-                  try rows(staged, "PRAGMA user_version") == rows(database, "PRAGMA user_version"),
+            let schema = try rows(database, sql)
+            let version = try rows(database, "PRAGMA user_version")
+            let stagedVersion = try rows(staged, "PRAGMA user_version")
+            let upgradesFromSeven = stagedVersion == [["7"]] && version == [["8"]]
+            let expectedSchema = upgradesFromSeven ? schema.filter { $0[2] != "library_documents" } : schema
+            guard stagedVersion == version || upgradesFromSeven,
+                  try rows(staged, sql) == expectedSchema,
                   try rows(staged, "PRAGMA quick_check") == [["ok"]],
                   try rows(staged, "PRAGMA foreign_key_check").isEmpty,
                   try databaseFingerprint(staged) == manifest.databaseFingerprint else {
                 throw invalid("数据库结构、版本或内容校验失败。")
             }
+            // Validate the original fingerprint before adding v8's document table to the staged copy.
+            if upgradesFromSeven { try LegadoDatabase.migrate(staged) }
             try FullBackupPortability.rebase(database: staged, assets: stage, sourceRoot: manifest.sourceRoot,
                                              destinationRoot: storage.support, preferences: &settings)
         }

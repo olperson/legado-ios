@@ -5,12 +5,14 @@ struct BackupSessionState {
     private struct Contents: Codable {
         var version = 1
         var account: WebDAVAccount?
+        var libraryBackupPassword: String?
         var http: [SavedCookie] = []
         var web: [SavedCookie] = []
         var sources: [String: [SourceNetworkPolicy.StoredCookie]] = [:]
     }
 
     private let account: WebDAVAccount?
+    private let libraryBackupPassword: String?
     private let httpCookies: [HTTPCookie]
     private let webCookies: [HTTPCookie]
     private let sourceCookies: [String: [SourceNetworkPolicy.StoredCookie]]
@@ -23,7 +25,8 @@ struct BackupSessionState {
         }
         let http = try sorted(HTTPCookieStorage.shared.cookies ?? [])
         let web = await storedCookies(in: WKWebsiteDataStore.default().httpCookieStore)
-        let contents = Contents(account: try WebDAVAccount.load(), http: http, web: try sorted(web),
+        let contents = Contents(account: try WebDAVAccount.load(), libraryBackupPassword: try WebDAVKeychain.loadPassword(),
+                                http: http, web: try sorted(web),
                                 sources: await SourceNetworkPolicy.shared.cookiesForBackup())
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
@@ -39,7 +42,7 @@ struct BackupSessionState {
                 throw BackupSessionError.invalidContents
             }
         }
-        return try Self(account: saved.account,
+        return try Self(account: saved.account, libraryBackupPassword: saved.libraryBackupPassword,
                         httpCookies: saved.http.map { try $0.cookie() },
                         webCookies: saved.web.map { try $0.cookie() },
                         sourceCookies: saved.sources)
@@ -47,6 +50,9 @@ struct BackupSessionState {
 
     func applyAccount() throws {
         if let account { try account.save() } else { try WebDAVAccount.remove() }
+        // Older backups predate this account. A replacement restore must not pair a
+        // password left on the device with the account selected by the restored settings.
+        try WebDAVKeychain.savePassword(libraryBackupPassword ?? "")
     }
 
     @MainActor func applyCookies() async {

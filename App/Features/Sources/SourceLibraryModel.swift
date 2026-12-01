@@ -34,15 +34,178 @@ final class SourceImportFile: @unchecked Sendable {
     }
 }
 
+enum SourceSortKey: String, CaseIterable, Sendable {
+    case manual
+    case weight
+    case name
+    case url
+    case update
+    case respond
+    case enabled
+
+    init(storedValue: String) {
+        self = SourceSortKey(rawValue: storedValue) ?? .manual
+    }
+}
+
+/// Precomputed read-only projection of the source catalog so large lists
+/// (thousands of book sources) filter, sort, group, and render without
+/// scanning or diffing full `BookSource` rule payloads inside SwiftUI `body`.
+struct SourceCatalogIndex: Sendable {
+    struct Entry: Identifiable, Hashable, Sendable {
+        let id: String
+        let name: String
+        let url: String
+        let subtitle: String
+        let enabled: Bool
+        let enabledExplore: Bool
+        let hasSearchURL: Bool
+        let groups: [String]
+        let weight: Int
+        let lastUpdateTime: Int64
+        let respondTime: Int64
+        let customOrder: Int
+        fileprivate let foldedName: String
+        fileprivate let foldedURL: String
+        fileprivate let foldedGroups: [String]
+
+        init(source: BookSource) {
+            let parsedGroups = source.groups
+            id = source.id
+            name = source.bookSourceName
+            url = source.bookSourceUrl
+            subtitle = parsedGroups.isEmpty
+                ? (URL(string: source.bookSourceUrl)?.host ?? source.bookSourceUrl)
+                : parsedGroups.joined(separator: " · ")
+            enabled = source.enabled
+            enabledExplore = source.enabledExplore
+            hasSearchURL = source.searchUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            groups = parsedGroups
+            weight = source.weight
+            lastUpdateTime = source.lastUpdateTime
+            respondTime = source.respondTime
+            customOrder = source.customOrder
+            foldedName = Self.fold(source.bookSourceName)
+            foldedURL = Self.fold(source.bookSourceUrl)
+            foldedGroups = parsedGroups.map(Self.fold)
+        }
+
+        fileprivate static func fold(_ text: String) -> String {
+            text.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: .current)
+        }
+
+        fileprivate func matches(foldedQuery: String) -> Bool {
+            foldedName.contains(foldedQuery)
+                || foldedURL.contains(foldedQuery)
+                || foldedGroups.contains(where: { $0.contains(foldedQuery) })
+        }
+    }
+
+    let entries: [Entry]
+    let enabledCount: Int
+    let groups: [String]
+    let groupCounts: [String: Int]
+    let ungroupedCount: Int
+    let entriesByGroup: [String: [Entry]]
+    let ungroupedEntries: [Entry]
+    let sourcesByID: [String: BookSource]
+
+    init(sources: [BookSource] = []) {
+        var projected: [Entry] = []
+        projected.reserveCapacity(sources.count)
+        var byID: [String: BookSource] = [:]
+        byID.reserveCapacity(sources.count)
+        var grouped: [String: [Entry]] = [:]
+        var ungrouped: [Entry] = []
+        var counts: [String: Int] = [:]
+        var active = 0
+
+        for source in sources {
+            let entry = Entry(source: source)
+            projected.append(entry)
+            byID[source.id] = source
+            if source.enabled { active += 1 }
+            if entry.groups.isEmpty {
+                ungrouped.append(entry)
+            } else {
+                for group in entry.groups {
+                    counts[group, default: 0] += 1
+                    grouped[group, default: []].append(entry)
+                }
+            }
+        }
+
+        self.entries = projected
+        self.enabledCount = active
+        self.groupCounts = counts
+        self.groups = counts.keys.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        self.ungroupedCount = ungrouped.count
+        self.entriesByGroup = grouped
+        self.ungroupedEntries = ungrouped
+        self.sourcesByID = byID
+    }
+
+    func entries(inGroup group: String?) -> [Entry] {
+        guard let group else { return entries }
+        return group.isEmpty ? ungroupedEntries : (entriesByGroup[group] ?? [])
+    }
+
+    func query(
+        group: String?,
+        searchText: String,
+        sort: SourceSortKey,
+        descending: Bool
+    ) -> [Entry] {
+        let bucket = entries(inGroup: group)
+        let trimmed = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let matched: [Entry]
+        if trimmed.isEmpty {
+            matched = bucket
+        } else {
+            let folded = Entry.fold(trimmed)
+            matched = bucket.filter { $0.matches(foldedQuery: folded) }
+        }
+        guard sort != .manual else { return matched }
+        return matched.sorted { lhs, rhs in
+            descending ? Self.isOrdered(rhs, before: lhs, by: sort) : Self.isOrdered(lhs, before: rhs, by: sort)
+        }
+    }
+
+    private static func isOrdered(_ lhs: Entry, before rhs: Entry, by sort: SourceSortKey) -> Bool {
+        switch sort {
+        case .weight:
+            lhs.weight == rhs.weight
+                ? lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+                : lhs.weight < rhs.weight
+        case .name:
+            lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
+        case .url:
+            lhs.url.localizedStandardCompare(rhs.url) == .orderedAscending
+        case .update:
+            lhs.lastUpdateTime == rhs.lastUpdateTime ? lhs.name < rhs.name : lhs.lastUpdateTime > rhs.lastUpdateTime
+        case .respond:
+            lhs.respondTime == rhs.respondTime ? lhs.name < rhs.name : lhs.respondTime < rhs.respondTime
+        case .enabled:
+            lhs.enabled == rhs.enabled ? lhs.name < rhs.name : lhs.enabled && !rhs.enabled
+        case .manual:
+            lhs.customOrder < rhs.customOrder
+        }
+    }
+}
+
 @MainActor
 final class SourceLibraryModel: ObservableObject {
-    @Published private(set) var sources: [BookSource] = []
+    @Published private(set) var sources: [BookSource] = [] {
+        didSet { rebuildCatalogIndex() }
+    }
     @Published private var activeOperations = 0
     var isWorking: Bool { activeOperations > 0 }
     var snapshotRestoreTask: Task<Void, Error>?
     var canRestoreSnapshot: Bool { snapshotRestoreTask == nil && !isWorking && saveTask == nil && pendingImport == nil }
     @Published var notice: Notice?
     @Published var pendingImport: PendingImport?
+    private(set) var catalogIndex = SourceCatalogIndex()
+    private(set) var catalogRevision = 0
 
     struct PendingImport: Identifiable, Sendable {
         struct Item: Identifiable, Sendable {
@@ -87,8 +250,19 @@ final class SourceLibraryModel: ObservableObject {
     private var saveGeneration = 0
     private var persistedSources: [BookSource] = []
 
-    var groups: [String] {
-        Array(Set(sources.flatMap(\.groups))).sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+    var groups: [String] { catalogIndex.groups }
+    var groupCounts: [String: Int] { catalogIndex.groupCounts }
+    var enabledCount: Int { catalogIndex.enabledCount }
+
+    func source(id: String) -> BookSource? { catalogIndex.sourcesByID[id] }
+
+    func entries(inGroup group: String) -> [SourceCatalogIndex.Entry] {
+        catalogIndex.entries(inGroup: group)
+    }
+
+    private func rebuildCatalogIndex() {
+        catalogIndex = SourceCatalogIndex(sources: sources)
+        catalogRevision &+= 1
     }
 
     init(repository: any BookSourceRepository, importTransport: any HTTPTransport = URLSessionHTTPTransport.shared) {
@@ -96,7 +270,7 @@ final class SourceLibraryModel: ObservableObject {
         self.importTransport = importTransport
     }
 
-    static func live(database: LegadoDatabase? = try? LegadoDatabase(url: LegadoDatabase.defaultURL())) -> SourceLibraryModel {
+    static func live(database: LegadoDatabase? = try? LegadoDatabase.shared()) -> SourceLibraryModel {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("Legado", isDirectory: true)
         let legacy = base.appendingPathComponent("book-sources.json")
@@ -110,8 +284,13 @@ final class SourceLibraryModel: ObservableObject {
         SourceLibraryModel(repository: InMemoryBookSourceRepository(sources: sources))
     }
 
-    func load() async {
-        guard sources.isEmpty else { return }
+    func waitForLibraryWrites() async {
+        _ = await saveTask?.value
+    }
+
+    func load(force: Bool = false) async {
+        guard force || sources.isEmpty else { return }
+        await waitForSnapshotRestore()
         let generation = saveGeneration
         _ = await saveTask?.value
         activeOperations += 1
@@ -200,7 +379,7 @@ final class SourceLibraryModel: ObservableObject {
         var updated = sources
         guard let index = updated.firstIndex(where: { $0.id == sourceID }) else { return }
         updated[index].enabled = enabled
-        await persist(updated, successTitle: nil)
+        await persist(updated, singleUpdate: updated[index], successTitle: nil)
     }
 
     func applySilentSubscription(_ data: Data) async throws {
@@ -386,7 +565,7 @@ final class SourceLibraryModel: ObservableObject {
         var updated = sources
         guard let index = updated.firstIndex(where: { $0.id == sourceID }) else { return }
         updated[index].enabledExplore = enabled
-        await persist(updated, successTitle: nil)
+        await persist(updated, singleUpdate: updated[index], successTitle: nil)
     }
 
     func saveSource(_ source: BookSource, replacing oldSourceID: String? = nil) async -> Bool {
@@ -466,9 +645,9 @@ final class SourceLibraryModel: ObservableObject {
     }
 
     @discardableResult
-    private func persist(_ updated: [BookSource], successTitle: String?) async -> Bool {
+    private func persist(_ updated: [BookSource], singleUpdate: BookSource? = nil, successTitle: String?) async -> Bool {
         do {
-            try await saveSources(updated)
+            try await saveSources(updated, singleUpdate: singleUpdate)
             if let successTitle {
                 notice = .init(kind: .success, title: successTitle, detail: "")
             }
@@ -491,7 +670,7 @@ final class SourceLibraryModel: ObservableObject {
         )
     }
 
-    private func saveSources(_ updated: [BookSource]) async throws {
+    private func saveSources(_ updated: [BookSource], singleUpdate: BookSource? = nil) async throws {
         guard snapshotRestoreTask == nil else { throw LibraryRestoreError.restoring }
         sources = updated
         saveGeneration &+= 1
@@ -500,7 +679,11 @@ final class SourceLibraryModel: ObservableObject {
         let task = Task { @MainActor [weak self, repository] () -> Result<Void, Error> in
             _ = await previousSave?.value
             do {
-                try await repository.save(updated)
+                if let singleUpdate {
+                    try await repository.saveUpdate(singleUpdate, in: updated)
+                } else {
+                    try await repository.save(updated)
+                }
                 self?.persistedSources = updated
                 return .success(())
             } catch {
@@ -526,11 +709,232 @@ final class SourceLibraryModel: ObservableObject {
         _ incoming: [BookSource],
         invalidItems: [PendingImport.InvalidItem] = []
     ) {
-        let existingByID = Dictionary(uniqueKeysWithValues: sources.map { ($0.id, $0) })
+        let existingByID = Dictionary(sources.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let unique = incoming.reduce(into: [String: BookSource]()) { $0[$1.id] = $1 }
         pendingImport = .init(items: Array(unique.values)
             .sorted { $0.bookSourceName.localizedStandardCompare($1.bookSourceName) == .orderedAscending }
             .map { .init(source: $0, existing: existingByID[$0.id]) },
             invalidItems: invalidItems)
+    }
+}
+
+/// Manages large-scale batch source checks off the SwiftUI view body with
+/// bounded concurrency, safe deduplication, and throttled UI snapshots.
+@MainActor
+final class SourceBatchTestModel: ObservableObject {
+    enum Status: Equatable, Sendable {
+        case waiting
+        case testing
+        case passed(Int)
+        case failed(String)
+        case skipped(String)
+    }
+
+    struct Snapshot: Equatable, Sendable {
+        var statuses: [String: Status] = [:]
+        var completedCount = 0
+        var totalCount = 0
+        var failedCount = 0
+        var skippedCount = 0
+        var isTesting = false
+        var selectedFailedIDs = Set<String>()
+    }
+
+    static let defaultPublishInterval: TimeInterval = 0.2
+    static let maximumBatchConcurrency = 8
+    static let maximumBatchComplexConcurrency = 1
+    static let maximumBatchItemsPerSource = 20
+    static let maximumBatchResponseBytes = 4 * 1_024 * 1_024
+
+    @Published private(set) var snapshot = Snapshot()
+
+    var statuses: [String: Status] { snapshot.statuses }
+    var completedCount: Int { snapshot.completedCount }
+    var totalCount: Int { snapshot.totalCount }
+    var failedCount: Int { snapshot.failedCount }
+    var skippedCount: Int { snapshot.skippedCount }
+    var isTesting: Bool { snapshot.isTesting }
+    var selectedFailedIDs: Set<String> { snapshot.selectedFailedIDs }
+
+    private let service: BookSearchService
+    private let publishInterval: TimeInterval
+    private let configuredConcurrencyOverride: Int?
+    private var task: Task<Void, Never>?
+    private var flushTask: Task<Void, Never>?
+    private var working = Snapshot()
+    private var hasUnpublishedChanges = false
+    private var lastPublishedAt: TimeInterval = 0
+    private var runGeneration = 0
+
+    init(
+        service: BookSearchService = .init(),
+        publishInterval: TimeInterval = defaultPublishInterval,
+        maximumConcurrentSources: Int? = nil
+    ) {
+        self.service = service
+        self.publishInterval = max(publishInterval, 0)
+        self.configuredConcurrencyOverride = maximumConcurrentSources
+    }
+
+    deinit {
+        task?.cancel()
+        flushTask?.cancel()
+    }
+
+    func start(sources: [BookSource], keyword: String) {
+        stop()
+        let keyword = keyword.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !keyword.isEmpty, !sources.isEmpty else { return }
+
+        var seen = Set<String>()
+        var uniqueSources: [BookSource] = []
+        uniqueSources.reserveCapacity(sources.count)
+        for source in sources where seen.insert(source.id).inserted {
+            uniqueSources.append(source)
+        }
+
+        var initialStatuses: [String: Status] = [:]
+        initialStatuses.reserveCapacity(uniqueSources.count)
+        var testable: [BookSource] = []
+        testable.reserveCapacity(uniqueSources.count)
+        var skipped = 0
+        for source in uniqueSources {
+            if source.searchUrl?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false {
+                initialStatuses[source.id] = .waiting
+                testable.append(source)
+            } else {
+                initialStatuses[source.id] = .skipped("无搜索规则")
+                skipped += 1
+            }
+        }
+
+        runGeneration &+= 1
+        let generation = runGeneration
+        working = Snapshot(
+            statuses: initialStatuses,
+            completedCount: 0,
+            totalCount: testable.count,
+            failedCount: 0,
+            skippedCount: skipped,
+            isTesting: !testable.isEmpty,
+            selectedFailedIDs: []
+        )
+        publishNow()
+
+        guard !testable.isEmpty else { return }
+
+        let requestedConcurrency = max(
+            configuredConcurrencyOverride ?? ApplicationSettingsStore.shared.settings.concurrentSources,
+            1
+        )
+        let batchConcurrency = min(requestedConcurrency, Self.maximumBatchConcurrency)
+
+        task = Task { [service] in
+            for await outcome in service.searchOutcomes(
+                keyword: keyword,
+                sources: testable,
+                maximumConcurrentSources: batchConcurrency,
+                includeDisabled: true,
+                maximumConcurrentComplexSources: Self.maximumBatchComplexConcurrency,
+                maximumItemsPerSource: Self.maximumBatchItemsPerSource,
+                maximumResponseBytes: Self.maximumBatchResponseBytes,
+                recordHistory: false,
+                onSourceStarted: { [weak self] sourceID in
+                    Task { @MainActor [weak self] in
+                        self?.markStarted(sourceID, generation: generation)
+                    }
+                }
+            ) {
+                guard !Task.isCancelled, generation == runGeneration else { return }
+                working.completedCount += 1
+                if outcome.books.isEmpty {
+                    let message = outcome.diagnostics.first(where: { $0.severity == .error })?.message
+                        ?? "没有搜索到结果"
+                    working.statuses[outcome.sourceID] = .failed(message)
+                    working.failedCount += 1
+                    working.selectedFailedIDs.insert(outcome.sourceID)
+                } else {
+                    working.statuses[outcome.sourceID] = .passed(outcome.books.count)
+                }
+                scheduleThrottledPublish(generation: generation)
+            }
+            guard !Task.isCancelled, generation == runGeneration else { return }
+            working.isTesting = false
+            task = nil
+            flushTask?.cancel()
+            flushTask = nil
+            publishNow()
+        }
+    }
+
+    func stop() {
+        runGeneration &+= 1
+        task?.cancel()
+        task = nil
+        flushTask?.cancel()
+        flushTask = nil
+        var changed = working.isTesting
+        working.isTesting = false
+        for (id, status) in working.statuses where status == .testing {
+            working.statuses[id] = .waiting
+            changed = true
+        }
+        if changed || hasUnpublishedChanges {
+            publishNow()
+        }
+    }
+
+    func toggleSelection(_ sourceID: String) {
+        if !working.selectedFailedIDs.insert(sourceID).inserted {
+            working.selectedFailedIDs.remove(sourceID)
+        }
+        publishNow()
+    }
+
+    func clearSelectedFailedIDs() {
+        guard !working.selectedFailedIDs.isEmpty else { return }
+        working.selectedFailedIDs.removeAll()
+        publishNow()
+    }
+
+    func waitUntilFinished() async {
+        await task?.value
+    }
+
+    private func markStarted(_ sourceID: String, generation: Int) {
+        guard generation == runGeneration,
+              working.isTesting,
+              working.statuses[sourceID] == .waiting else { return }
+        working.statuses[sourceID] = .testing
+        scheduleThrottledPublish(generation: generation)
+    }
+
+    private func scheduleThrottledPublish(generation: Int) {
+        hasUnpublishedChanges = true
+        let now = ProcessInfo.processInfo.systemUptime
+        if publishInterval <= 0 || now - lastPublishedAt >= publishInterval {
+            flushTask?.cancel()
+            flushTask = nil
+            publishNow()
+            return
+        }
+        guard flushTask == nil else { return }
+        let remaining = max(publishInterval - (now - lastPublishedAt), 0.01)
+        flushTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(remaining * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.runGeneration == generation else { return }
+            self.flushTask = nil
+            if self.hasUnpublishedChanges {
+                self.publishNow()
+            }
+        }
+    }
+
+    private func publishNow() {
+        hasUnpublishedChanges = false
+        lastPublishedAt = ProcessInfo.processInfo.systemUptime
+        if snapshot != working {
+            snapshot = working
+        }
     }
 }

@@ -23,6 +23,11 @@ public struct HTTPResponse: Sendable {
         self.rssArticle = rssArticle
     }
 
+    private static let contentTypeCharsetRegex = try? NSRegularExpression(
+        pattern: #"charset\s*=\s*[\"']?([^;\"'\s]+)"#,
+        options: .caseInsensitive
+    )
+
     public var decodedText: String {
         let encoding = requestedCharset.flatMap(HTTPTextDecoder.encoding(named:))
             ?? contentTypeCharset.flatMap(HTTPTextDecoder.encoding(named:))
@@ -35,12 +40,33 @@ public struct HTTPResponse: Sendable {
     }
 
     public var decodedJSON: JSONValue? {
-        try? JSONValue.decode(data: Data(decodedText.utf8))
+        Self.decodeJSON(from: decodedText)
+    }
+
+    func decodeTextAndJSON() -> (text: String, json: JSONValue?) {
+        let text = decodedText
+        return (text, Self.decodeJSON(from: text))
+    }
+
+    static func looksLikeJSON(_ text: String) -> Bool {
+        for byte in text.utf8 {
+            switch byte {
+            case 0x20, 0x09, 0x0A, 0x0D: continue
+            case 0x7B, 0x5B, 0x22, 0x2D, 0x30...0x39, 0x74, 0x66, 0x6E: return true // { [ " - 0-9 t f n
+            default: return false
+            }
+        }
+        return false
+    }
+
+    static func decodeJSON(from text: String) -> JSONValue? {
+        guard looksLikeJSON(text) else { return nil }
+        return try? JSONValue.decode(data: Data(text.utf8))
     }
 
     private var contentTypeCharset: String? {
         guard let value = headers.first(where: { $0.key.caseInsensitiveCompare("Content-Type") == .orderedSame })?.value,
-              let expression = try? NSRegularExpression(pattern: #"charset\s*=\s*[\"']?([^;\"'\s]+)"#, options: .caseInsensitive),
+              let expression = Self.contentTypeCharsetRegex,
               let match = expression.firstMatch(in: value, range: NSRange(value.startIndex..., in: value)),
               let range = Range(match.range(at: 1), in: value) else { return nil }
         return String(value[range])
@@ -48,10 +74,12 @@ public struct HTTPResponse: Sendable {
 }
 
 public enum HTTPTextDecoder {
+    private static let metaTagRegex = try? NSRegularExpression(pattern: #"<meta\b[^>]*>"#, options: .caseInsensitive)
+    private static let metaCharsetRegex = try? NSRegularExpression(pattern: #"charset\s*=\s*["']?\s*([a-zA-Z0-9_-]+)"#, options: .caseInsensitive)
+
     public static func htmlEncoding(_ data: Data) -> String.Encoding? {
         let head = String(decoding: data.prefix(16_384), as: UTF8.self)
-        guard let meta = try? NSRegularExpression(pattern: #"<meta\b[^>]*>"#, options: .caseInsensitive),
-              let charset = try? NSRegularExpression(pattern: #"charset\s*=\s*["']?\s*([a-zA-Z0-9_-]+)"#, options: .caseInsensitive) else { return nil }
+        guard let meta = metaTagRegex, let charset = metaCharsetRegex else { return nil }
         for tag in meta.matches(in: head, range: NSRange(head.startIndex..., in: head)) {
             guard let match = charset.firstMatch(in: head, range: tag.range),
                   let range = Range(match.range(at: 1), in: head),
@@ -106,6 +134,18 @@ public enum HTTPTextDecoder {
 
 public protocol HTTPTransport: Sendable {
     func data(for request: URLRequest) async throws -> HTTPResponse
+}
+
+enum LegadoHTTPRequestProperty {
+    static let maximumResponseBytes = "LegadoMaximumResponseBytes"
+    static let defaultMaximumResponseBytes = 64 * 1_024 * 1_024
+
+    static func maximumResponseBytes(for request: URLRequest) -> Int {
+        if let limit = URLProtocol.property(forKey: maximumResponseBytes, in: request) as? Int, limit > 0 {
+            return limit
+        }
+        return defaultMaximumResponseBytes
+    }
 }
 
 enum ReviewPageAddress {
@@ -165,7 +205,7 @@ public final class LegadoUnsafeTrustDelegate: NSObject, URLSessionTaskDelegate, 
             return
         }
         let settings = settingsStore.settings
-        let address = try? ApplicationSettings.parseHosts(settings.hosts)[request.url?.host?.lowercased() ?? ""]
+        let address = (try? settingsStore.hostsMap(for: settings))?[request.url?.host?.lowercased() ?? ""]
         completionHandler(interceptHostsRedirects && settings.proxy.isEmpty && address != nil ? nil : request)
     }
 
@@ -284,7 +324,7 @@ public final class URLSessionHTTPTransport: ProxyHTTPTransport, StreamingHTTPTra
         do {
             let response: HTTPResponse
             if settings.proxy.isEmpty,
-               let address = try ApplicationSettings.parseHosts(settings.hosts)[request.url?.host?.lowercased() ?? ""] {
+               let address = try settingsStore.hostsMap(for: settings)[request.url?.host?.lowercased() ?? ""] {
                 response = try await HostsHTTPTransport.data(for: request, address: address, ignoreCertificateErrors: settings.ignoreCertificateErrors)
             } else {
                 let session = try configuredSession(settings: settings)
@@ -404,7 +444,7 @@ public final class URLSessionHTTPTransport: ProxyHTTPTransport, StreamingHTTPTra
         let request = settings.configure(original)
         let started = Date()
         do {
-            let response = try await rawData(for: request, session: session)
+            let response = try await rawData(for: request, session: session, interceptHostsRedirects: false)
             guard (200...299).contains(response.statusCode) else { throw HTTPClientError.statusResponse(response) }
             DiagnosticLog.shared.network(request, status: response.statusCode, startedAt: started)
             return response
@@ -414,15 +454,209 @@ public final class URLSessionHTTPTransport: ProxyHTTPTransport, StreamingHTTPTra
         }
     }
 
-    private func rawData(for request: URLRequest, session: URLSession) async throws -> HTTPResponse {
-        let (data, response) = try await session.data(for: request)
-        guard let http = response as? HTTPURLResponse, let url = http.url else { throw HTTPClientError.nonHTTPResponse }
-        return .init(data: data, statusCode: http.statusCode, headers: Self.headers(from: http), finalURL: url)
+    private func rawData(
+        for request: URLRequest,
+        session: URLSession,
+        interceptHostsRedirects: Bool = true
+    ) async throws -> HTTPResponse {
+        try Task.checkCancellation()
+        let maxBytes = LegadoHTTPRequestProperty.maximumResponseBytes(for: request)
+        let settings = settingsStore.settings
+        let resourceTimeout: TimeInterval
+        if settings.timeoutSeconds > 0 {
+            resourceTimeout = Double(settings.timeoutSeconds)
+        } else {
+            let base = request.timeoutInterval > 0 ? request.timeoutInterval : 30
+            resourceTimeout = min(max(base * 1.5, base + 4), 180)
+        }
+        let delegate = BoundedDataTaskDelegate(
+            maxBytes: maxBytes,
+            settingsStore: settingsStore,
+            interceptHostsRedirects: interceptHostsRedirects
+        )
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let task = session.dataTask(with: request)
+                task.delegate = delegate
+                delegate.start(task: task, continuation: continuation, timeout: resourceTimeout)
+            }
+        } onCancel: {
+            delegate.cancel()
+        }
     }
 
-    private static func headers(from response: HTTPURLResponse) -> [String: String] {
+    fileprivate static func headers(from response: HTTPURLResponse) -> [String: String] {
         response.allHeaderFields.reduce(into: [:]) { result, entry in
             result[String(describing: entry.key)] = String(describing: entry.value)
+        }
+    }
+}
+
+private final class BoundedDataTaskDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let maxBytes: Int
+    private let settingsStore: ApplicationSettingsStore
+    private let interceptHostsRedirects: Bool
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<HTTPResponse, Error>?
+    private var httpResponse: HTTPURLResponse?
+    private var buffer = Data()
+    private var terminalError: Error?
+    private var finished = false
+    private weak var activeTask: URLSessionDataTask?
+    private var timeoutWorkItem: DispatchWorkItem?
+
+    init(
+        maxBytes: Int,
+        settingsStore: ApplicationSettingsStore,
+        interceptHostsRedirects: Bool
+    ) {
+        self.maxBytes = max(maxBytes, 1_024)
+        self.settingsStore = settingsStore
+        self.interceptHostsRedirects = interceptHostsRedirects
+        super.init()
+    }
+
+    func start(
+        task: URLSessionDataTask,
+        continuation: CheckedContinuation<HTTPResponse, Error>,
+        timeout: TimeInterval
+    ) {
+        let preCancelledError: Error? = lock.withLock {
+            if finished { return terminalError ?? CancellationError() }
+            self.activeTask = task
+            self.continuation = continuation
+            let workItem = DispatchWorkItem { [weak self] in
+                self?.failAndCancel(URLError(.timedOut))
+            }
+            self.timeoutWorkItem = workItem
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + max(timeout, 1), execute: workItem)
+            return nil
+        }
+        if let preCancelledError {
+            task.cancel()
+            continuation.resume(throwing: preCancelledError)
+            return
+        }
+        task.resume()
+    }
+
+    func cancel() {
+        failAndCancel(CancellationError())
+    }
+
+    private func failAndCancel(_ error: Error) {
+        let payload: (URLSessionDataTask?, CheckedContinuation<HTTPResponse, Error>?, DispatchWorkItem?)? = lock.withLock {
+            guard !finished else { return nil }
+            finished = true
+            terminalError = error
+            let task = activeTask
+            let cont = continuation
+            let timer = timeoutWorkItem
+            activeTask = nil
+            continuation = nil
+            timeoutWorkItem = nil
+            httpResponse = nil
+            buffer.removeAll(keepingCapacity: false)
+            return (task, cont, timer)
+        }
+        guard let (task, cont, timer) = payload else { return }
+        timer?.cancel()
+        task?.cancel()
+        cont?.resume(throwing: error)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        let resolved = LegadoUnsafeTrustDelegate.resolution(
+            for: challenge,
+            ignoreCertificateErrors: settingsStore.settings.ignoreCertificateErrors
+        )
+        completionHandler(resolved.0, resolved.1)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        guard ReviewPageAddress.permitsRedirect(for: task.originalRequest, to: request.url) else {
+            completionHandler(nil)
+            return
+        }
+        let settings = settingsStore.settings
+        let address = (try? settingsStore.hostsMap(for: settings))?[request.url?.host?.lowercased() ?? ""]
+        completionHandler(interceptHostsRedirects && settings.proxy.isEmpty && address != nil ? nil : request)
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        if response.expectedContentLength > Int64(maxBytes) {
+            failAndCancel(URLError(.dataLengthExceedsMaximum))
+            completionHandler(.cancel)
+            return
+        }
+        let shouldAllow: Bool = lock.withLock {
+            guard !finished else { return false }
+            httpResponse = response as? HTTPURLResponse
+            buffer.removeAll(keepingCapacity: false)
+            if response.expectedContentLength > 0 {
+                buffer.reserveCapacity(min(Int(response.expectedContentLength), min(maxBytes, 512 * 1_024)))
+            }
+            return true
+        }
+        completionHandler(shouldAllow ? .allow : .cancel)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        let exceeded: Bool = lock.withLock {
+            guard !finished else { return false }
+            if buffer.count + data.count > maxBytes { return true }
+            buffer.append(data)
+            return false
+        }
+        if exceeded {
+            failAndCancel(URLError(.dataLengthExceedsMaximum))
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        let payload: (CheckedContinuation<HTTPResponse, Error>?, DispatchWorkItem?, HTTPURLResponse?, Data)? = lock.withLock {
+            guard !finished else { return nil }
+            finished = true
+            let cont = continuation
+            let timer = timeoutWorkItem
+            let response = httpResponse
+            let body = buffer
+            continuation = nil
+            timeoutWorkItem = nil
+            activeTask = nil
+            httpResponse = nil
+            buffer = Data()
+            return (cont, timer, response, body)
+        }
+        guard let (cont, timer, response, body) = payload else { return }
+        timer?.cancel()
+        if let error {
+            cont?.resume(throwing: error)
+        } else if let http = response, let url = http.url {
+            cont?.resume(returning: HTTPResponse(
+                data: body,
+                statusCode: http.statusCode,
+                headers: URLSessionHTTPTransport.headers(from: http),
+                finalURL: url
+            ))
+        } else {
+            cont?.resume(throwing: HTTPClientError.nonHTTPResponse)
         }
     }
 }
@@ -455,6 +689,18 @@ public final class LegadoCookieStore: @unchecked Sendable {
         lock.unlock()
         if let result { return result }
         return cookieMap(persistent.cookie(for: persistenceKey(url)) ?? "")[key] ?? ""
+    }
+
+    /// Scripts can provide a request Cookie header (multiple pairs) or one
+    /// Set-Cookie value with response attributes such as Path and Max-Age.
+    func setScriptCookies(_ header: String, for url: String) {
+        let parts = header.split(separator: ";").map { $0.trimmingCharacters(in: .whitespaces) }
+        let attributes: Set<String> = ["domain", "path", "expires", "max-age", "samesite", "secure", "httponly", "priority", "partitioned"]
+        if parts.dropFirst().contains(where: { attributes.contains($0.prefix(while: { $0 != "=" }).lowercased()) }) {
+            setCookie(header, for: url)
+        } else {
+            for pair in parts where pair.contains("=") { setCookie(pair, for: url) }
+        }
     }
 
     public func setCookie(_ cookie: String, for value: String) {
@@ -673,7 +919,7 @@ public actor SourceNetworkPolicy {
         if prepared.url.scheme?.lowercased() == "data", !prepared.useWebView {
             do {
                 let response = try dataURIResponse(for: prepared)
-                let transformed = try await transformBodyIfNeeded(response, prepared: prepared, source: source)
+                let transformed = try await transformBodyIfNeeded(response, prepared: prepared, source: source, timeout: timeout)
                 await snapshotRecorder?.record(
                     stage: snapshotStage,
                     sourceID: source.id,
@@ -737,7 +983,7 @@ public actor SourceNetworkPolicy {
                     throw HTTPClientError.statusResponse(response)
                 }
                 if source.enabledCookieJar == true { captureCookies(response: response, sourceID: source.id) }
-                let transformed = try await transformBodyIfNeeded(response, prepared: prepared, source: source)
+                let transformed = try await transformBodyIfNeeded(response, prepared: prepared, source: source, timeout: timeout)
                 await snapshotRecorder?.record(stage: snapshotStage, sourceID: source.id, prepared: prepared, rawResponse: response, response: transformed, timeout: timeout)
                 return transformed
             } catch is CancellationError {
@@ -851,7 +1097,7 @@ public actor SourceNetworkPolicy {
                     throw HTTPClientError.statusResponse(response)
                 }
                 if source.enabledCookieJar == true { captureCookies(response: response, sourceID: source.id) }
-                let transformed = try await transformBodyIfNeeded(response, prepared: prepared, source: source)
+                let transformed = try await transformBodyIfNeeded(response, prepared: prepared, source: source, timeout: timeout)
                 await snapshotRecorder?.record(stage: snapshotStage, sourceID: source.id, prepared: prepared, rawResponse: response, response: transformed, timeout: timeout)
                 DiagnosticLog.shared.network(request, status: response.statusCode, startedAt: started)
                 return transformed
@@ -875,7 +1121,8 @@ public actor SourceNetworkPolicy {
     private nonisolated func transformBodyIfNeeded(
         _ original: HTTPResponse,
         prepared: PreparedRequest,
-        source: BookSource
+        source: BookSource,
+        timeout: TimeInterval
     ) async throws -> HTTPResponse {
         var response = original
         response.requestVariables = prepared.variables
@@ -886,20 +1133,30 @@ public actor SourceNetworkPolicy {
             return response
         }
         guard let script = prepared.bodyJavaScript else { return response }
-        let transformed = try await javaScript.evaluateAsync(
-            script: script,
-            result: .string(response.decodedText),
-            executionContext: .init(
-                variables: response.requestVariables,
-                baseURL: response.finalURL.absoluteString,
-                key: prepared.key,
-                page: prepared.page,
-                source: source,
-                book: prepared.book,
-                chapter: prepared.chapter,
-                rssArticle: prepared.rssArticle
-            )
+        let cancellation = RuleExecutionCancellation()
+        var execution = RuleExecutionContext(
+            variables: response.requestVariables,
+            baseURL: response.finalURL.absoluteString,
+            key: prepared.key,
+            page: prepared.page,
+            source: source,
+            book: prepared.book,
+            chapter: prepared.chapter,
+            rssArticle: prepared.rssArticle
         )
+        execution.cancellation = cancellation
+        execution.requestTimeout = timeout
+        let snapshot = execution
+        let decodedText = response.decodedText
+        let transformed = try await withTaskCancellationHandler {
+            try await javaScript.evaluateAsync(
+                script: script,
+                result: .string(decodedText),
+                executionContext: snapshot
+            )
+        } onCancel: {
+            cancellation.cancel()
+        }
         response.data = Data(transformed.value.stringValue.utf8)
         response.requestedCharset = "utf-8"
         response.requestVariables = transformed.variables
